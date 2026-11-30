@@ -189,6 +189,7 @@ export default function AdminSalesTab() {
           sale={modal === "new" ? null : modal}
           items={inventory.data || []}
           pastNames={uniqueValues((sales.data || []).map((s) => s.product_name))}
+          pastSales={sales.data || []}
           customers={customers.data || []}
           canCosts={canCosts}
           onClose={() => setModal(null)}
@@ -286,10 +287,23 @@ function startingCosts(sale, items) {
   return { lines: mainCostLines(), batch: "" };
 }
 
-function SaleModal({ sale, items, pastNames, customers, canCosts, onClose, onSaved }) {
+// The most recent sale of the same inventory item or item name that has a production cost
+function lastCostedSale(sales, { itemId, name }) {
+  const key = name?.trim().toLowerCase();
+  if (!itemId && !key) return null;
+  return sales
+    .filter((s) => num(s.unit_cost) > 0
+      && ((itemId && s.inventory_item_id === itemId) || (key && s.product_name?.trim().toLowerCase() === key)))
+    .sort((a, b) => recordDate(b).localeCompare(recordDate(a)))[0] || null;
+}
+
+function SaleModal({ sale, items, pastNames, pastSales, customers, canCosts, onClose, onSaved }) {
   const isEdit = !!sale;
   const [start] = useState(() => startingCosts(sale, items));
   const [lines, setLines] = useState(start.lines);
+  // The past sale the cost lines were copied from; cleared once they're edited by hand
+  const [autoCost, setAutoCost] = useState(null);
+  const editLines = (update) => { setAutoCost(null); setLines(update); };
   const [form, setForm] = useState({
     inventory_item_id: sale?.inventory_item_id || "",
     product_name: sale?.product_name || "",
@@ -319,10 +333,31 @@ function SaleModal({ sale, items, pastNames, customers, canCosts, onClose, onSav
   // Stock this sale can draw on: what's on hand, plus what this sale already took if editing the same item
   const available = item ? num(item.stock_qty) + (isEdit && sale.inventory_item_id === item.id ? num(sale.quantity) || 1 : 0) : null;
 
+  // On a new sale, copy the costs of the last time this item sold — unless costs were typed in by hand
+  const fillFromPastSale = (match) => {
+    if (!canCosts || isEdit || (!autoCost && hasCosts)) return;
+    if (match) {
+      const past = startingCosts(match, items);
+      setLines(past.lines);
+      setForm((f) => ({ ...f, cost_batch: past.batch }));
+      setAutoCost(match);
+    } else if (autoCost) {
+      setLines(mainCostLines());
+      setForm((f) => ({ ...f, cost_batch: "" }));
+      setAutoCost(null);
+    }
+  };
+
+  const changeName = (name) => {
+    set("product_name", name);
+    fillFromPastSale(lastCostedSale(pastSales, { name }));
+  };
+
   const pickItem = (id) => {
     const it = items.find((i) => i.id === id);
     const sheet = it?.cost_lines?.length > 0;
-    if (sheet) setLines(editableLines(it.cost_lines));
+    if (sheet) { setLines(editableLines(it.cost_lines)); setAutoCost(null); }
+    else if (it) fillFromPastSale(lastCostedSale(pastSales, { itemId: id, name: it.name }));
     setForm((f) => ({
       ...f,
       inventory_item_id: id,
@@ -414,8 +449,8 @@ function SaleModal({ sale, items, pastNames, customers, canCosts, onClose, onSav
       </Field>
 
       {!form.inventory_item_id && (
-        <Field label="Item sold *">
-          <SuggestInput values={pastNames} value={form.product_name} onChange={(e) => set("product_name", e.target.value)} placeholder="What did you sell?" />
+        <Field label="Item sold *" hint={canCosts && !isEdit ? "Pick something you've sold before to fill in its last production cost" : undefined}>
+          <SuggestInput values={pastNames} value={form.product_name} onChange={(e) => changeName(e.target.value)} placeholder="What did you sell?" />
         </Field>
       )}
 
@@ -437,9 +472,11 @@ function SaleModal({ sale, items, pastNames, customers, canCosts, onClose, onSav
       {canCosts && (
         <>
           <div>
-            <CostLinesEditor lines={lines} setLines={setLines} title="Production costs for this sale" />
+            <CostLinesEditor lines={lines} setLines={editLines} title="Production costs for this sale" />
             <p className="text-xs text-muted-foreground mt-1.5">
-              {item?.cost_lines?.length
+              {autoCost
+                ? `Filled in from your last sale of ${autoCost.product_name} on ${formatDate(recordDate(autoCost))} (${money(autoCost.unit_cost)} each). Changes here only apply to this sale.`
+                : item?.cost_lines?.length
                 ? "Filled in from the inventory cost sheet. Changes here only apply to this sale."
                 : "List everything that went into making what you sold: materials, labour, transport, finishing..."}
             </p>
